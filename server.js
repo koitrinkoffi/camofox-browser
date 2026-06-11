@@ -517,6 +517,25 @@ async function withUserLimit(userId, operation) {
   }
 }
 
+async function buildCookiesOnlyStorageState(storageState) {
+  if (!storageState) return null;
+
+  let parsed = storageState;
+  if (typeof storageState === 'string') {
+    const raw = await fs.promises.readFile(storageState, 'utf8');
+    parsed = JSON.parse(raw);
+  }
+
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.cookies)) {
+    return null;
+  }
+
+  return {
+    cookies: parsed.cookies,
+    origins: [],
+  };
+}
+
 async function safePageClose(page) {
   if (!page || page.isClosed()) return;
   try {
@@ -1198,7 +1217,26 @@ async function getSession(userId, { trace = false } = {}) {
         log('info', 'session proxy assigned', { userId: key, proxy: sessionProxy.server });
       }
       await pluginEvents.emitAsync('session:creating', { userId: key, contextOptions });
-      const context = await b.newContext(contextOptions);
+      let context;
+      try {
+        context = await b.newContext(contextOptions);
+      } catch (err) {
+        if (!contextOptions.storageState) {
+          throw err;
+        }
+        const cookiesOnlyState = await buildCookiesOnlyStorageState(contextOptions.storageState);
+        if (!cookiesOnlyState) {
+          throw err;
+        }
+        log('warn', 'newContext failed with persisted storageState; retrying with cookies only', {
+          userId: key,
+          error: err.message,
+        });
+        context = await b.newContext({
+          ...contextOptions,
+          storageState: cookiesOnlyState,
+        });
+      }
 
       let tracePath = null;
       if (trace) {
@@ -3273,34 +3311,56 @@ app.post('/tabs/:tabId/click', async (req, res) => {
       const doClick = async (locatorOrSelector, isLocator) => {
         const locator = isLocator ? locatorOrSelector : tabState.page.locator(locatorOrSelector);
         
+        const domClick = async () => {
+          await locator.evaluate((el) => {
+            el.scrollIntoView({ block: 'center', inline: 'center' });
+            el.click();
+          });
+        };
+        
         if (onGoogleSerp) {
           try {
-            await locator.click({ timeout: 3000, force: true });
+            await locator.click({ timeout: 3000, force: true, noWaitAfter: true });
           } catch (forceErr) {
             log('warn', 'google force click failed, trying mouse sequence');
-            await dispatchMouseSequence(locator);
+            try {
+              await dispatchMouseSequence(locator);
+            } catch (mouseErr) {
+              log('warn', 'mouse sequence failed, trying DOM click', { error: mouseErr.message });
+              await domClick();
+            }
           }
           return;
         }
         
         try {
           // First try normal click (respects visibility, enabled, not-obscured)
-          await locator.click({ timeout: 3000 });
+          await locator.click({ timeout: 3000, noWaitAfter: true });
         } catch (err) {
           // Fallback 1: If intercepted by overlay, retry with force
           if (err.message.includes('intercepts pointer events')) {
             log('warn', 'click intercepted, retrying with force');
             try {
-              await locator.click({ timeout: 3000, force: true });
+              await locator.click({ timeout: 3000, force: true, noWaitAfter: true });
             } catch (forceErr) {
               // Fallback 2: Full mouse event sequence for stubborn JS handlers
               log('warn', 'force click failed, trying mouse sequence');
-              await dispatchMouseSequence(locator);
+              try {
+                await dispatchMouseSequence(locator);
+              } catch (mouseErr) {
+                log('warn', 'mouse sequence failed, trying DOM click', { error: mouseErr.message });
+                await domClick();
+              }
             }
           } else if (err.message.includes('not visible') || err.message.toLowerCase().includes('timeout')) {
             // Fallback 2: Element not responding to click, try mouse sequence
             log('warn', 'click timeout, trying mouse sequence');
-            await dispatchMouseSequence(locator);
+            try {
+              await dispatchMouseSequence(locator);
+            } catch (mouseErr) {
+              log('warn', 'mouse sequence failed, trying DOM click', { error: mouseErr.message });
+              await domClick();
+            }
           } else {
             throw err;
           }
@@ -3662,8 +3722,18 @@ app.post('/tabs/:tabId/scroll', async (req, res) => {
     await withTabLock(req.params.tabId, async () => {
       const isVertical = direction === 'up' || direction === 'down';
       const delta = (direction === 'up' || direction === 'left') ? -amount : amount;
-      await tabState.page.mouse.wheel(isVertical ? 0 : delta, isVertical ? delta : 0);
-      await tabState.page.waitForTimeout(300);
+      const dx = isVertical ? 0 : delta;
+      const dy = isVertical ? delta : 0;
+      await tabState.page.evaluate(({ dx, dy }) => {
+        window.scrollBy(dx, dy);
+        return {
+          x: window.scrollX,
+          y: window.scrollY,
+          width: document.documentElement?.scrollWidth || document.body?.scrollWidth || 0,
+          height: document.documentElement?.scrollHeight || document.body?.scrollHeight || 0,
+        };
+      }, { dx, dy });
+      await tabState.page.waitForTimeout(100);
     });
     
     pluginEvents.emit('tab:scroll', { userId, tabId: req.params.tabId, direction, amount });
