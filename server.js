@@ -3761,6 +3761,148 @@ app.post('/tabs/:tabId/upload', authMiddleware(), async (req, res) => {
   }
 });
 
+// Dropzone upload
+/**
+ * @openapi
+ * /tabs/{tabId}/dropzone-upload:
+ *   post:
+ *     tags: [Interaction]
+ *     summary: Attach local files to a Dropzone.js-style uploader
+ *     description: >-
+ *       For drag-and-drop widgets (Dropzone.js etc.) where a plain file input
+ *       isn't reachable. Tries, in order: the native file chooser via the
+ *       dropzone element, the file chooser via its hidden input, setInputFiles
+ *       on the hidden input, and finally a synthetic drag-drop with the file
+ *       injected through the evaluate-arg channel (no HTTP size cap). Each
+ *       attempt is verified by an actual upload signal (preview / input.files /
+ *       filename text) so the response reports the strategy that truly worked.
+ *     parameters:
+ *       - name: tabId
+ *         in: path
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [userId, paths]
+ *             properties:
+ *               userId: { type: string }
+ *               selector: { type: string, description: "Dropzone element selector (default .dropzone)" }
+ *               paths: { type: array, items: { type: string } }
+ *     responses:
+ *       200: { description: Upload result. }
+ *       400: { description: Bad request. }
+ *       404: { description: Tab not found. }
+ */
+app.post('/tabs/:tabId/dropzone-upload', authMiddleware(), async (req, res) => {
+  const tabId = req.params.tabId;
+  try {
+    const { userId, selector, paths } = req.body;
+    if (!userId) return res.status(400).json({ error: 'userId required' });
+    const dropSel = (selector && String(selector).trim()) || '.dropzone';
+    const fileList = Array.isArray(paths) ? paths : (paths ? [paths] : []);
+    if (!fileList.length) return res.status(400).json({ error: 'paths required (non-empty array of local file paths)' });
+    for (const p of fileList) {
+      if (typeof p !== 'string' || !p) return res.status(400).json({ error: 'each path must be a non-empty string' });
+      if (!fs.existsSync(p)) return res.status(400).json({ error: `file not found: ${p}` });
+    }
+
+    const session = sessions.get(normalizeUserId(userId));
+    const found = session && findTab(session, tabId);
+    if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
+    session.lastAccess = Date.now();
+    const { tabState } = found;
+    tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
+
+    const fileNames = fileList.map((p) => String(p).split(/[\\/]/).pop());
+
+    const result = await withUserLimit(userId, () => withTabLock(tabId, async () => {
+      const page = tabState.page;
+      const attempts = [];
+      // Count an upload "signal": Dropzone previews, any populated file input, or
+      // the filename appearing inside the dropzone — robust across uploader skins.
+      const signal = async () => page.evaluate((names) => ({
+        previews: document.querySelectorAll('.dz-preview, .dz-image-preview, .dz-filename').length,
+        filed: [...document.querySelectorAll('input[type=file]')].some((i) => i.files && i.files.length),
+        named: names.some((n) => [...document.querySelectorAll('.dropzone, [class*="dz"]')]
+          .some((e) => (e.textContent || '').includes(n))),
+      }), fileNames).catch(() => ({ previews: 0, filed: false, named: false }));
+
+      const before = await signal();
+      const worked = async () => {
+        await page.waitForTimeout(1200);
+        const s = await signal();
+        return s.previews > before.previews || s.filed || s.named;
+      };
+
+      // A: native file chooser by clicking the dropzone element
+      try {
+        const [fc] = await Promise.all([
+          page.waitForEvent('filechooser', { timeout: 5000 }),
+          page.locator(dropSel).first().click({ timeout: 5000 }),
+        ]);
+        await fc.setFiles(fileList);
+        if (await worked()) return { strategy: 'filechooser-dropzone', attempts };
+        attempts.push('A:no-signal');
+      } catch (e) { attempts.push('A:' + String(e.message).split('\n')[0]); }
+
+      // B: native file chooser by clicking the hidden input
+      try {
+        const inp = page.locator(`${dropSel} input[type=file], input.dz-hidden-input`).last();
+        const [fc] = await Promise.all([
+          page.waitForEvent('filechooser', { timeout: 5000 }),
+          inp.click({ force: true, timeout: 5000 }),
+        ]);
+        await fc.setFiles(fileList);
+        if (await worked()) return { strategy: 'filechooser-input', attempts };
+        attempts.push('B:no-signal');
+      } catch (e) { attempts.push('B:' + String(e.message).split('\n')[0]); }
+
+      // C: setInputFiles directly on the hidden input
+      try {
+        const inp = page.locator(`${dropSel} input[type=file], input.dz-hidden-input`).last();
+        await inp.setInputFiles(fileList, { timeout: 5000 });
+        if (await worked()) return { strategy: 'setInputFiles', attempts };
+        attempts.push('C:no-signal');
+      } catch (e) { attempts.push('C:' + String(e.message).split('\n')[0]); }
+
+      // D: synthetic drag-drop with the file injected via the evaluate-arg channel
+      try {
+        const b64 = fs.readFileSync(fileList[0]).toString('base64');
+        const out = await page.evaluate(async ({ b64, name, sel }) => {
+          const bin = atob(b64), arr = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+          const file = new File([arr], name, { type: 'application/octet-stream' });
+          const dt = new DataTransfer(); dt.items.add(file);
+          const el = document.querySelector(sel); if (!el) return 'no-el';
+          for (const t of ['dragenter', 'dragover', 'drop']) {
+            const ev = new Event(t, { bubbles: true, cancelable: true });
+            Object.defineProperty(ev, 'dataTransfer', { value: dt });
+            el.dispatchEvent(ev);
+          }
+          return 'dispatched';
+        }, { b64, name: fileNames[0], sel: dropSel });
+        if (out === 'dispatched' && await worked()) return { strategy: 'synthetic-drop', attempts };
+        attempts.push('D:' + out);
+      } catch (e) { attempts.push('D:' + String(e.message).split('\n')[0]); }
+
+      const err = new Error('dropzone-upload: all strategies failed [' + attempts.join(' | ') + ']');
+      err.statusCode = 422;
+      throw err;
+    }));
+
+    log('info', 'dropzone-uploaded', { reqId: req.reqId, tabId, strategy: result.strategy });
+    pluginEvents.emit('tab:upload', { userId, tabId, selector: dropSel, count: fileList.length, mode: 'dropzone' });
+    res.json({ ok: true, uploaded: fileList.length, ...result });
+  } catch (err) {
+    log('error', 'dropzone-upload failed', { reqId: req.reqId, tabId, error: err.message });
+    handleRouteError(err, req, res);
+  }
+});
+
 // Press key
 /**
  * @openapi

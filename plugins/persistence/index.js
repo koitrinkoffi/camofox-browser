@@ -116,9 +116,29 @@ export async function register(app, ctx, pluginConfig = {}) {
 
   // On shutdown: checkpoint all remaining sessions
   events.on('server:shutdown', async () => {
+    if (flushTimer) clearInterval(flushTimer);
     for (const [userId, context] of activeSessions) {
       await checkpoint(userId, context, 'shutdown').catch(() => {});
     }
     activeSessions.clear();
   });
+
+  // Periodic flush: the close/shutdown checkpoints can miss state when a restart
+  // races teardown or the process is killed abruptly, silently dropping a fresh
+  // login (e.g. a logged-in session lost on `systemctl restart`). Flushing active
+  // sessions on an interval guarantees the latest cookies/localStorage are on
+  // disk regardless of how the process ends.
+  const flushMs = Number(
+    process.env.CAMOFOX_PERSIST_FLUSH_MS || pluginConfig.flushIntervalMs || 30000,
+  );
+  let flushTimer = null;
+  if (flushMs > 0) {
+    flushTimer = setInterval(() => {
+      for (const [userId, context] of activeSessions) {
+        checkpoint(userId, context, 'periodic_flush').catch(() => {});
+      }
+    }, flushMs);
+    flushTimer.unref?.();
+    log('info', 'persistence periodic flush enabled', { flushMs });
+  }
 }
