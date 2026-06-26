@@ -3625,6 +3625,142 @@ app.post('/tabs/:tabId/type', async (req, res) => {
   }
 });
 
+// Upload files
+/**
+ * @openapi
+ * /tabs/{tabId}/upload:
+ *   post:
+ *     tags: [Interaction]
+ *     summary: Upload local files to a file input element
+ *     description: >-
+ *       Attaches one or more local files to a file input. Tries setInputFiles on
+ *       the resolved element first (works for hidden <input type=file>); if the
+ *       target is a button/label that opens the native dialog, falls back to the
+ *       file chooser. Paths are read from the server's local filesystem, so this
+ *       assumes camofox shares a filesystem with the caller (single-host deploy).
+ *     parameters:
+ *       - name: tabId
+ *         in: path
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [userId, paths]
+ *             properties:
+ *               userId:
+ *                 type: string
+ *               ref:
+ *                 type: string
+ *               selector:
+ *                 type: string
+ *               paths:
+ *                 type: array
+ *                 items:
+ *                   type: string
+ *                 description: Local file paths to upload.
+ *     responses:
+ *       200:
+ *         description: Upload result.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 ok:
+ *                   type: boolean
+ *                 uploaded:
+ *                   type: integer
+ *       400:
+ *         description: Bad request.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       404:
+ *         description: Tab not found.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ */
+app.post('/tabs/:tabId/upload', authMiddleware(), async (req, res) => {
+  const tabId = req.params.tabId;
+
+  try {
+    const { userId, ref, selector, paths } = req.body;
+    if (!userId) return res.status(400).json({ error: 'userId required' });
+    if (!ref && !selector) return res.status(400).json({ error: 'ref or selector required' });
+
+    // paths are read from the local filesystem -- camofox is assumed to share a disk
+    // with the caller (single-host deploy). For a remote camofox, send bytes instead.
+    const fileList = Array.isArray(paths) ? paths : (paths ? [paths] : []);
+    if (fileList.length === 0) {
+      return res.status(400).json({ error: 'paths required (non-empty array of local file paths)' });
+    }
+    for (const p of fileList) {
+      if (typeof p !== 'string' || !p) {
+        return res.status(400).json({ error: 'each path must be a non-empty string' });
+      }
+      if (!fs.existsSync(p)) {
+        return res.status(400).json({ error: `file not found: ${p}` });
+      }
+    }
+
+    const session = sessions.get(normalizeUserId(userId));
+    const found = session && findTab(session, tabId);
+    if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
+    session.lastAccess = Date.now();
+
+    const { tabState } = found;
+    tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
+
+    await withUserLimit(userId, () => withTabLock(tabId, async () => {
+      // Resolve the target locator (ref preferred, selector fallback) -- mirrors /click and /type.
+      let locator = null;
+      if (ref) {
+        locator = refToLocator(tabState.page, ref, tabState.refs);
+        if (!locator) {
+          log('info', 'auto-refreshing refs before upload', { ref, hadRefs: tabState.refs.size });
+          tabState.refs = await refreshTabRefs(tabState, { reason: 'upload' });
+          locator = refToLocator(tabState.page, ref, tabState.refs);
+        }
+        if (!locator) {
+          const maxRef = tabState.refs.size > 0 ? `e${tabState.refs.size}` : 'none';
+          throw new StaleRefsError(ref, maxRef, tabState.refs.size);
+        }
+      } else {
+        locator = tabState.page.locator(selector);
+      }
+
+      // Cascade: setInputFiles works when the target IS an <input type=file> (even hidden).
+      // If it isn't a file input, fall back to the native file chooser: arm the listener,
+      // click the trigger element, then set the files.
+      try {
+        await locator.setInputFiles(fileList, { timeout: 10000 });
+      } catch (directErr) {
+        log('warn', 'direct setInputFiles failed, trying file chooser', { error: directErr.message });
+        const [chooser] = await Promise.all([
+          tabState.page.waitForEvent('filechooser', { timeout: 10000 }),
+          locator.click({ timeout: 10000 }),
+        ]);
+        await chooser.setFiles(fileList);
+      }
+    }));
+
+    log('info', 'uploaded', { reqId: req.reqId, tabId, count: fileList.length });
+    pluginEvents.emit('tab:upload', { userId, tabId, ref, selector, count: fileList.length });
+    res.json({ ok: true, uploaded: fileList.length });
+  } catch (err) {
+    log('error', 'upload failed', { reqId: req.reqId, tabId, error: err.message });
+    handleRouteError(err, req, res);
+  }
+});
+
 // Press key
 /**
  * @openapi

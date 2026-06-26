@@ -137,6 +137,36 @@ function createTestApp() {
     `);
   });
   
+  // Page with file inputs for upload tests:
+  //  - #file-input: a plain <input type=file multiple> (direct setInputFiles path)
+  //  - #trigger: a button that opens a hidden <input type=file> (file-chooser fallback path)
+  // The selected file names are reflected into the #result heading so the
+  // accessibility snapshot can assert what was attached.
+  app.get('/upload-page', (req, res) => {
+    res.send(`
+      <!DOCTYPE html>
+      <html><head><title>Upload Test</title></head>
+      <body>
+        <h1>Upload Test Page</h1>
+        <input type="file" id="file-input" multiple />
+        <button id="trigger" type="button">Choose via dialog</button>
+        <input type="file" id="hidden-input" style="display:none" multiple />
+        <h2 id="result">no file</h2>
+        <script>
+          function reflect(files) {
+            var names = Array.prototype.map.call(files, function (f) { return f.name; });
+            document.getElementById('result').textContent =
+              files.length ? ('uploaded: ' + names.join(', ')) : 'no file';
+          }
+          document.getElementById('file-input').addEventListener('change', function (e) { reflect(e.target.files); });
+          var hidden = document.getElementById('hidden-input');
+          hidden.addEventListener('change', function (e) { reflect(e.target.files); });
+          document.getElementById('trigger').addEventListener('click', function () { hidden.click(); });
+        </script>
+      </body></html>
+    `);
+  });
+
   // Page with refresh counter (to verify refresh actually works)
   let refreshCount = 0;
   app.get('/refresh-test', (req, res) => {

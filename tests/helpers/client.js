@@ -123,6 +123,10 @@ class BrowserClient {
   async press(tabId, key) {
     return this.request('POST', `/tabs/${tabId}/press`, { userId: this.userId, key });
   }
+
+  async upload(tabId, options) {
+    return this.request('POST', `/tabs/${tabId}/upload`, { userId: this.userId, ...options });
+  }
   
   async scroll(tabId, options) {
     return this.request('POST', `/tabs/${tabId}/scroll`, { userId: this.userId, ...options });
