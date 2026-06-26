@@ -1,5 +1,6 @@
 import { Camoufox, launchOptions } from 'camoufox-js';
 import { VirtualDisplay } from 'camoufox-js/dist/virtdisplay.js';
+import { FingerprintGenerator } from 'fingerprint-generator';
 import { firefox } from 'playwright-core';
 import express from 'express';
 import crypto from 'crypto';
@@ -558,6 +559,26 @@ function getHostOS() {
   return 'linux';
 }
 
+// Generate a desktop-only fingerprint to avoid mobile viewport overrides.
+function generateDesktopFingerprint(targetOS = 'windows') {
+  const generator = new FingerprintGenerator({
+    browsers: ['firefox'],
+    operatingSystems: [targetOS],
+    devices: ['desktop'],
+  });
+
+  const { fingerprint } = generator.getFingerprint({
+    screen: {
+      minWidth: 1920,
+      maxWidth: 1920,
+      minHeight: 1080,
+      maxHeight: 1080,
+    },
+  });
+
+  return fingerprint;
+}
+
 // Proxy strategy for outbound browsing.
 const proxyPool = createProxyPool(CONFIG.proxy);
 
@@ -993,6 +1014,8 @@ async function launchBrowserInstance() {
     });
 
     try {
+      const desktopFingerprint = generateDesktopFingerprint(hostOS);
+
       const options = await launchOptions({
         executable_path: externalCamoufox?.executablePath,
         headless: useVirtualDisplay ? false : true,
@@ -1002,6 +1025,14 @@ async function launchBrowserInstance() {
         proxy: launchProxy,
         geoip: !!launchProxy,
         virtual_display: vdDisplay,
+        fingerprint: desktopFingerprint,
+        window: [1920, 1080],
+        screen: {
+          minWidth: 1920,
+          maxWidth: 1920,
+          minHeight: 1080,
+          maxHeight: 1080,
+        },
       });
       options.proxy = normalizePlaywrightProxy(options.proxy);
       await pluginEvents.emitAsync('browser:launching', { options });
