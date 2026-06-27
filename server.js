@@ -4053,6 +4053,197 @@ app.post('/tabs/:tabId/scroll', async (req, res) => {
   }
 });
 
+/**
+ * @openapi
+ * /tabs/{tabId}/drag:
+ *   post:
+ *     tags: [Interaction]
+ *     summary: Press the mouse, move, and release (general-purpose drag-and-drop)
+ *     description: >
+ *       Performs a real mouse drag with Playwright (`mouse.move -> down -> move(steps) -> up`).
+ *       General purpose: drag a UI element onto another, operate a slider, solve a
+ *       drag/slider/puzzle CAPTCHA, or paint a selection on a canvas widget
+ *       (e.g. DHTMLX timeline) where synthetic events do not register.
+ *       Start and end points may each be given as absolute viewport coordinates
+ *       (`fromX/fromY`, `toX/toY` or `from`/`to` `{x,y}`), a snapshot `ref`
+ *       (`fromRef`/`toRef`), or a CSS `selector` (`fromSelector`/`toSelector`,
+ *       dragged from/to the element center). Optional `waypoints` define an explicit
+ *       path between press and release (useful for curved slider captchas); `humanize`
+ *       adds eased motion with slight jitter.
+ *     parameters:
+ *       - name: tabId
+ *         in: path
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [userId]
+ *             properties:
+ *               userId: { type: string }
+ *               fromX: { type: number }
+ *               fromY: { type: number }
+ *               toX: { type: number }
+ *               toY: { type: number }
+ *               from: { type: object, properties: { x: { type: number }, y: { type: number } } }
+ *               to: { type: object, properties: { x: { type: number }, y: { type: number } } }
+ *               fromRef: { type: string }
+ *               toRef: { type: string }
+ *               fromSelector: { type: string }
+ *               toSelector: { type: string }
+ *               waypoints:
+ *                 type: array
+ *                 items: { type: object, properties: { x: { type: number }, y: { type: number } } }
+ *               steps: { type: integer, default: 20, description: 'Interpolation steps per segment.' }
+ *               holdMs: { type: integer, default: 120, description: 'Pause after mousedown.' }
+ *               releaseDelayMs: { type: integer, default: 120, description: 'Pause before mouseup.' }
+ *               button: { type: string, default: 'left', enum: ['left', 'middle', 'right'] }
+ *               humanize: { type: boolean, default: false, description: 'Eased motion + slight jitter.' }
+ *     responses:
+ *       200:
+ *         description: Drag performed.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 ok: { type: boolean }
+ *                 from: { type: object, properties: { x: { type: integer }, y: { type: integer } } }
+ *                 to: { type: object, properties: { x: { type: integer }, y: { type: integer } } }
+ *                 refsAvailable: { type: boolean }
+ *       400:
+ *         description: Missing userId or an unresolvable start/end point.
+ *       404:
+ *         description: Tab not found.
+ */
+app.post('/tabs/:tabId/drag', async (req, res) => {
+  try {
+    const {
+      userId,
+      from, to,
+      fromX, fromY, toX, toY,
+      fromRef, toRef,
+      fromSelector, toSelector,
+      waypoints,
+      steps = 20,
+      holdMs = 120,
+      releaseDelayMs = 120,
+      button = 'left',
+      humanize = false,
+    } = req.body;
+
+    if (!userId) return res.status(400).json({ error: 'userId required' });
+    const session = sessions.get(normalizeUserId(userId));
+    const found = session && findTab(session, req.params.tabId);
+    if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
+    session.lastAccess = Date.now();
+
+    const { tabState } = found;
+    tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
+
+    // Resolve a target point to absolute viewport CSS pixels from coords | ref | selector.
+    const resolvePoint = async (label, ref, selector, point, px, py) => {
+      if (typeof px === 'number' && typeof py === 'number') return { x: px, y: py };
+      if (point && typeof point.x === 'number' && typeof point.y === 'number') return { x: point.x, y: point.y };
+      let locator = null;
+      if (ref) {
+        locator = refToLocator(tabState.page, ref, tabState.refs);
+        if (!locator) {
+          try { tabState.refs = await refreshTabRefs(tabState, { reason: 'pre_drag', timeoutMs: 4000 }); } catch (e) {}
+          locator = refToLocator(tabState.page, ref, tabState.refs);
+        }
+        if (!locator) throw new Error(`${label}: ref not found (${ref})`);
+      } else if (selector) {
+        locator = tabState.page.locator(selector);
+      } else {
+        throw new Error(`${label}: provide coordinates, a ref, or a selector`);
+      }
+      const box = await locator.boundingBox();
+      if (!box) throw new Error(`${label}: element not visible (no bounding box)`);
+      return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    };
+
+    const result = await withUserLimit(userId, () => withTabLock(req.params.tabId, async () => {
+      // Heavy pages (Firefox/Camoufox + busy main thread, e.g. DHTMLX widgets)
+      // dispatch mouse input slowly, so allow a generous lock window.
+      const start = await resolvePoint('from', fromRef, fromSelector, from, fromX, fromY);
+      const end = await resolvePoint('to', toRef, toSelector, to, toX, toY);
+
+      const mouse = tabState.page.mouse;
+      const wait = (ms) => tabState.page.waitForTimeout(Math.max(0, ms | 0));
+      const moveSteps = Math.max(1, Math.min(200, steps | 0));
+
+      // Path: start -> waypoints -> end
+      const path = [];
+      if (Array.isArray(waypoints)) {
+        for (const w of waypoints) {
+          if (w && typeof w.x === 'number' && typeof w.y === 'number') path.push({ x: w.x, y: w.y });
+        }
+      }
+      path.push(end);
+
+      // Bound every mouse phase so a page-induced stall can never reach the
+      // handler timeout; log each phase to pinpoint any stall.
+      const phase = async (label, p, ms = 25000) => {
+        let timer;
+        const guard = new Promise((_, rej) => {
+          timer = setTimeout(() => rej(new Error(`drag phase timed out: ${label}`)), ms);
+        });
+        try { return await Promise.race([p, guard]); } finally { clearTimeout(timer); }
+      };
+
+      // Position with a single dispatch (heavy pages are ~1s per move dispatch).
+      await phase('move_to_start', mouse.move(start.x, start.y));
+      await phase('mouse_down', mouse.down({ button }));
+      await wait(holdMs);
+
+      let prev = start;
+      for (const target of path) {
+        if (humanize) {
+          for (let i = 1; i <= moveSteps; i++) {
+            const t = i / moveSteps;
+            const ease = t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t; // easeInOutQuad
+            const jitter = (i > 1 && i < moveSteps) ? (Math.random() - 0.5) * 2 : 0;
+            await phase('move_human', mouse.move(
+              prev.x + (target.x - prev.x) * ease,
+              prev.y + (target.y - prev.y) * ease + jitter,
+              { steps: 1 },
+            ));
+          }
+        } else {
+          await phase('move_to_target', mouse.move(target.x, target.y, { steps: moveSteps }));
+        }
+        prev = target;
+      }
+
+      await wait(releaseDelayMs);
+      await phase('mouse_up', mouse.up({ button }));
+      await wait(80);
+
+      // Do NOT rebuild the accessibility tree here: a drag can leave the page in a
+      // heavy/transient state (open lightbox, canvas widget) where buildRefs blocks
+      // and blows the handler timeout. Refs from before the drag may be stale, so the
+      // caller should /snapshot next; we just report whether any refs currently exist.
+      return {
+        ok: true,
+        from: { x: Math.round(start.x), y: Math.round(start.y) },
+        to: { x: Math.round(end.x), y: Math.round(end.y) },
+        refsAvailable: tabState.refs.size > 0,
+      };
+    }, 90000));
+
+    pluginEvents.emit('tab:drag', { userId, tabId: req.params.tabId });
+    res.json(result);
+  } catch (err) {
+    log('error', 'drag failed', { reqId: req.reqId, error: err.message });
+    handleRouteError(err, req, res);
+  }
+});
+
 // Viewport
 /**
  * @openapi
