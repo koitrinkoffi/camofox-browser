@@ -6,6 +6,7 @@ import express from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
+import nodePath from 'path';
 import { expandMacro } from './lib/macros.js';
 import { loadConfig } from './lib/config.js';
 import { normalizePlaywrightProxy, createProxyPool, buildProxyUrl } from './lib/proxy.js';
@@ -40,6 +41,16 @@ import { initSentry, captureException as sentryCaptureException, setupExpressErr
 import { prepareExternalCamoufoxExecutable } from './lib/camoufox-executable.js';
 
 const CONFIG = loadConfig();
+
+// Realpath of the optional upload allowlist root (CONFIG.uploadsDir), resolved
+// once and cached. Returns null when no upload sandbox is configured. (PR #4164)
+let _uploadsRootReal = null;
+async function uploadsRootReal() {
+  if (!CONFIG.uploadsDir) return null;
+  if (_uploadsRootReal) return _uploadsRootReal;
+  _uploadsRootReal = await fs.promises.realpath(nodePath.resolve(CONFIG.uploadsDir));
+  return _uploadsRootReal;
+}
 
 // --- Crash reporter (opt-in, anonymized GitHub issues) ---
 import { readFileSync } from 'fs';
@@ -176,6 +187,14 @@ const IFRAME_SKIP_PATTERNS = [
   /web-pixel/i, /analytics/i, /tracking/i, /gtm/i, /facebook/i,
   /doubleclick/i, /google.*tag/i, /hotjar/i, /segment/i, /sentry/i,
   /recaptcha/i, /gstatic/i, /app-bridge/i, /extensions\.shopifycdn/i,
+  // Bot-detection / anti-automation frames. These are short-lived and frequently
+  // DETACH mid-ariaSnapshot, which hangs buildRefs until the handler timeout (30s)
+  // and surfaces as a spurious 500 on the click/snapshot that triggered the rebuild.
+  // e.g. LinkedIn injects PerimeterX (px-iframe-*/px-captcha) on authenticated
+  // actions such as the connection-invite modal, so skipping these is required for
+  // those write flows to work. (upstream PR #5591)
+  /px-iframe/i, /px-captcha/i, /perimeterx/i, /\bcaptcha\b/i, /hcaptcha/i,
+  /arkose/i, /funcaptcha/i, /datadome/i,
 ];
 const MAX_IFRAMES_TO_PROCESS = 8;
 const IFRAME_SNAPSHOT_TIMEOUT_MS = 3000;
@@ -3317,7 +3336,23 @@ app.post('/tabs/:tabId/click', async (req, res) => {
       // Full mouse event sequence for stubborn JS click handlers (mirrors Swift WebView.swift)
       // Dispatches: mouseover -> mouseenter -> mousedown -> mouseup -> click
       const dispatchMouseSequence = async (locator) => {
-        const box = await locator.boundingBox();
+        // boundingBox() with no timeout inherits Playwright's 30s default, which
+        // silently eats the entire handler budget when the element detached after
+        // the failed click attempt (the page changed under us). Bound it to the
+        // remaining budget (capped at 3s) so the route fails fast with an
+        // actionable 422 instead of blowing HANDLER_TIMEOUT_MS into a 500.
+        // NOTE: the message deliberately avoids the 'timed out after' phrase so
+        // isTimeoutError() doesn't classify a detached element as a navigation
+        // timeout and destroy the whole session in handleRouteError(). (upstream PR #5663)
+        const bboxTimeout = Math.max(500, Math.min(3000, remainingBudget()));
+        let box;
+        try {
+          box = await locator.boundingBox({ timeout: bboxTimeout });
+        } catch (e) {
+          const detachedErr = new Error(`Element not actionable: no bounding box within ${bboxTimeout}ms (element likely detached after page change). Call snapshot to refresh refs and retry.`);
+          detachedErr.statusCode = 422;
+          throw detachedErr;
+        }
         if (!box) throw new Error('Element not visible (no bounding box)');
         
         const x = box.x + box.width / 2;
@@ -3702,13 +3737,35 @@ app.post('/tabs/:tabId/upload', authMiddleware(), async (req, res) => {
     if (fileList.length === 0) {
       return res.status(400).json({ error: 'paths required (non-empty array of local file paths)' });
     }
+    // Resolve + harden each path. Containment is checked on the *realpath* (symlink-safe)
+    // so a symlink planted inside the allowlist can't point out of it. When CONFIG.uploadsDir
+    // is unset there is no directory restriction, but the realpath/regular-file checks still
+    // apply (better errors, and no directories/devices/FIFOs get attached). (upstream PR #4164)
+    const allowedRoot = await uploadsRootReal();
+    const resolvedPaths = [];
     for (const p of fileList) {
       if (typeof p !== 'string' || !p) {
         return res.status(400).json({ error: 'each path must be a non-empty string' });
       }
-      if (!fs.existsSync(p)) {
+      let real;
+      try {
+        real = await fs.promises.realpath(nodePath.resolve(p));
+      } catch {
         return res.status(400).json({ error: `file not found: ${p}` });
       }
+      if (allowedRoot && real !== allowedRoot && !real.startsWith(allowedRoot + nodePath.sep)) {
+        return res.status(400).json({ error: `path outside allowed uploads dir (${allowedRoot})` });
+      }
+      let st;
+      try {
+        st = await fs.promises.stat(real);
+      } catch {
+        return res.status(400).json({ error: `file not readable: ${p}` });
+      }
+      if (!st.isFile()) {
+        return res.status(400).json({ error: `not a regular file: ${p}` });
+      }
+      resolvedPaths.push(real);
     }
 
     const session = sessions.get(normalizeUserId(userId));
@@ -3741,14 +3798,14 @@ app.post('/tabs/:tabId/upload', authMiddleware(), async (req, res) => {
       // If it isn't a file input, fall back to the native file chooser: arm the listener,
       // click the trigger element, then set the files.
       try {
-        await locator.setInputFiles(fileList, { timeout: 10000 });
+        await locator.setInputFiles(resolvedPaths, { timeout: 10000 });
       } catch (directErr) {
         log('warn', 'direct setInputFiles failed, trying file chooser', { error: directErr.message });
         const [chooser] = await Promise.all([
           tabState.page.waitForEvent('filechooser', { timeout: 10000 }),
           locator.click({ timeout: 10000 }),
         ]);
-        await chooser.setFiles(fileList);
+        await chooser.setFiles(resolvedPaths);
       }
     }));
 
@@ -4049,6 +4106,191 @@ app.post('/tabs/:tabId/scroll', async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     log('error', 'scroll failed', { reqId: req.reqId, error: err.message });
+    handleRouteError(err, req, res);
+  }
+});
+
+// Mouse coordinates (viewport CSS pixels) — for drag/hover/canvas and human-handoff
+// flows where a coordinate is targeted directly instead of a ref/selector. (upstream PR #3377)
+/**
+ * @openapi
+ * /tabs/{tabId}/mouse:
+ *   post:
+ *     tags: [Interaction]
+ *     summary: Send a mouse action at viewport coordinates
+ *     parameters:
+ *       - name: tabId
+ *         in: path
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [userId, x, y]
+ *             properties:
+ *               userId: { type: string }
+ *               action: { type: string, enum: [click, move, down, up], default: click }
+ *               x: { type: number, description: X coordinate in viewport CSS pixels. }
+ *               y: { type: number, description: Y coordinate in viewport CSS pixels. }
+ *               button: { type: string, enum: [left, right, middle], default: left }
+ *               clickCount: { type: integer, minimum: 1, default: 1 }
+ *     responses:
+ *       200: { description: Mouse action result. }
+ *       400: { description: Invalid mouse request. }
+ *       404: { description: Tab not found. }
+ */
+app.post('/tabs/:tabId/mouse', async (req, res) => {
+  try {
+    const { userId, action = 'click', x, y, button = 'left', clickCount = 1 } = req.body;
+    if (!userId) return res.status(400).json({ error: 'userId required' });
+
+    const nx = Number(x);
+    const ny = Number(y);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+      return res.status(400).json({ error: 'numeric x and y required' });
+    }
+
+    const allowedActions = new Set(['click', 'move', 'down', 'up']);
+    if (!allowedActions.has(action)) {
+      return res.status(400).json({ error: "action must be 'click', 'move', 'down', or 'up'" });
+    }
+
+    const allowedButtons = new Set(['left', 'right', 'middle']);
+    if (!allowedButtons.has(button)) {
+      return res.status(400).json({ error: "button must be 'left', 'right', or 'middle'" });
+    }
+
+    const nClickCount = Math.floor(Number(clickCount));
+    if (!Number.isFinite(nClickCount) || nClickCount < 1) {
+      return res.status(400).json({ error: 'clickCount must be a positive integer' });
+    }
+
+    const session = sessions.get(normalizeUserId(userId));
+    const found = session && findTab(session, req.params.tabId);
+    if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
+
+    const { tabState } = found;
+    tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
+
+    await withUserLimit(userId, () => withTabLock(req.params.tabId, async () => {
+      if (action === 'move') {
+        await tabState.page.mouse.move(nx, ny);
+      } else if (action === 'down') {
+        await tabState.page.mouse.move(nx, ny);
+        await tabState.page.mouse.down({ button });
+      } else if (action === 'up') {
+        await tabState.page.mouse.move(nx, ny);
+        await tabState.page.mouse.up({ button });
+      } else {
+        await tabState.page.mouse.click(nx, ny, { button, clickCount: nClickCount });
+      }
+      await tabState.page.waitForTimeout(150);
+    }));
+
+    pluginEvents.emit('tab:mouse', { userId, tabId: req.params.tabId, action, x: nx, y: ny });
+    res.json({ ok: true, action, x: nx, y: ny });
+  } catch (err) {
+    failuresTotal.labels(classifyError(err), 'mouse').inc();
+    log('error', 'mouse failed', { reqId: req.reqId, error: err.message });
+    handleRouteError(err, req, res);
+  }
+});
+
+// Element-scoped mouse wheel (real Playwright wheel event at specific coordinates).
+// Use this when page-level /scroll doesn't reach a nested scrollable container
+// (e.g. virtualised feeds with anti-automation guards). (upstream PR #4210)
+/**
+ * @openapi
+ * /tabs/{tabId}/mouse-wheel:
+ *   post:
+ *     tags: [Interaction]
+ *     summary: Dispatch a real wheel event at element or coordinate
+ *     parameters:
+ *       - name: tabId
+ *         in: path
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [userId]
+ *             properties:
+ *               userId: { type: string }
+ *               ref: { type: string, description: Element ref (e.g. "e22"); wheel dispatched at its bounding-box centre. }
+ *               x: { type: number, description: Explicit x coordinate (ignored if ref is set). }
+ *               y: { type: number, description: Explicit y coordinate (ignored if ref is set). }
+ *               deltaX: { type: number, default: 0 }
+ *               deltaY: { type: number, default: 0 }
+ *     responses:
+ *       200: { description: Wheel dispatched. }
+ *       400: { description: Missing userId or both deltas are zero. }
+ *       404: { description: Tab not found. }
+ */
+app.post('/tabs/:tabId/mouse-wheel', async (req, res) => {
+  try {
+    const { userId, ref, x, y, deltaX = 0, deltaY = 0 } = req.body;
+    if (!userId) return res.status(400).json({ error: 'userId required' });
+    if (!deltaX && !deltaY) return res.status(400).json({ error: 'deltaX or deltaY required' });
+
+    const session = sessions.get(normalizeUserId(userId));
+    const found = session && findTab(session, req.params.tabId);
+    if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
+    session.lastAccess = Date.now();
+
+    const { tabState } = found;
+    tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
+
+    const result = await withTabLock(req.params.tabId, async () => {
+      let targetX, targetY;
+      if (ref) {
+        let locator = refToLocator(tabState.page, ref, tabState.refs);
+        if (!locator) {
+          try {
+            tabState.refs = await refreshTabRefs(tabState, { reason: 'pre_wheel', timeoutMs: 4000 });
+          } catch (e) {
+            if (e.message !== 'pre_click_refs_timeout' && e.message !== 'buildRefs_timeout') throw e;
+          }
+          locator = refToLocator(tabState.page, ref, tabState.refs);
+        }
+        if (!locator) {
+          const maxRef = tabState.refs.size > 0 ? `e${tabState.refs.size}` : 'none';
+          throw new StaleRefsError(ref, maxRef, tabState.refs.size);
+        }
+        // Bound boundingBox() so a detached element fails fast rather than hanging
+        // Playwright's 30s default (same rationale as the /click fix, PR #5663).
+        const box = await locator.boundingBox({ timeout: 3000 });
+        if (!box) throw new Error('Element not visible (no bounding box)');
+        targetX = box.x + box.width / 2;
+        targetY = box.y + box.height / 2;
+      } else if (typeof x === 'number' && typeof y === 'number') {
+        targetX = x;
+        targetY = y;
+      } else {
+        const vs = tabState.page.viewportSize();
+        targetX = vs.width / 2;
+        targetY = vs.height / 2;
+      }
+
+      await tabState.page.mouse.move(targetX, targetY);
+      await tabState.page.waitForTimeout(50);
+      await tabState.page.mouse.wheel(deltaX, deltaY);
+      await tabState.page.waitForTimeout(300);
+
+      return { x: Math.round(targetX), y: Math.round(targetY) };
+    });
+
+    pluginEvents.emit('tab:mouse-wheel', { userId, tabId: req.params.tabId, ref, deltaX, deltaY, ...result });
+    res.json({ ok: true, ...result, deltaX, deltaY });
+  } catch (err) {
+    log('error', 'mouse-wheel failed', { reqId: req.reqId, error: err.message });
     handleRouteError(err, req, res);
   }
 });
@@ -6637,7 +6879,7 @@ mountDocs(app);
 // --- Sentry Express error handler (after all routes, before app.listen) ---
 setupSentryErrorHandler(app);
 
-const server = app.listen(PORT, async () => {
+const server = app.listen(PORT, process.env.CAMOFOX_HOST || '127.0.0.1', async () => {
   startMemoryReporter();
   refreshActiveTabsGauge();
   refreshTabLockQueueDepth();
