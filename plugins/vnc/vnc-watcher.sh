@@ -15,6 +15,9 @@ set -e
 VNC_PORT="${VNC_PORT:-5900}"
 NOVNC_PORT="${NOVNC_PORT:-6080}"
 VNC_RESOLUTION="${VNC_RESOLUTION:-1920x1080x24}"
+# Log dir: /var/log is not writable under a non-root systemd --user service.
+VNC_LOG_DIR="${VNC_LOG_DIR:-${XDG_RUNTIME_DIR:-/tmp}}"
+mkdir -p "$VNC_LOG_DIR" 2>/dev/null || true
 
 log() { printf '[vnc-watcher] %s\n' "$*" >&2; }
 
@@ -40,7 +43,7 @@ if [ ! -d "$NOVNC_DIR" ]; then
 fi
 VNC_BIND="${VNC_BIND:-127.0.0.1}"
 log "Starting noVNC (websockify) on $VNC_BIND:$NOVNC_PORT -> 127.0.0.1:$VNC_PORT"
-websockify --web "$NOVNC_DIR" "$VNC_BIND:$NOVNC_PORT" "127.0.0.1:$VNC_PORT" >/var/log/novnc.log 2>&1 &
+websockify --web "$NOVNC_DIR" "$VNC_BIND:$NOVNC_PORT" "127.0.0.1:$VNC_PORT" >"$VNC_LOG_DIR/novnc.log" 2>&1 &
 
 log "VNC watcher started -- will attach x11vnc when Camoufox's Xvfb appears"
 
@@ -63,7 +66,7 @@ while true; do
     CURRENT_DISPLAY="$FOUND"
     log "Attaching x11vnc to DISPLAY=$CURRENT_DISPLAY"
 
-    X11VNC_ARGS="-display $CURRENT_DISPLAY -forever -shared -rfbport $VNC_PORT -noxdamage -quiet -bg -o /var/log/x11vnc.log"
+      X11VNC_ARGS="-display $CURRENT_DISPLAY -localhost -forever -shared -rfbport $VNC_PORT -noxdamage -quiet -bg -o $VNC_LOG_DIR/x11vnc.log"
     [ "${VIEW_ONLY:-0}" = "1" ] && X11VNC_ARGS="$X11VNC_ARGS -viewonly"
     if [ -n "$PASSFILE" ]; then
       X11VNC_ARGS="$X11VNC_ARGS -rfbauth $PASSFILE"
