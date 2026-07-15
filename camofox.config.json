@@ -5,6 +5,14 @@
   "plugins": {
     "youtube": { "enabled": true },
     "persistence": { "enabled": true },
-    "vnc": { "enabled": false, "resolution": "1920x1080" }
+    "vnc": { "enabled": false, "resolution": "1920x1080" },
+    "stealth": {
+      "enabled": true,
+      "locale": "fr-FR",
+      "timezone": "Europe/Paris",
+      "geoLat": 48.1173,
+      "geoLon": -1.6778,
+      "blockWebrtc": true
+    }
   }
 }
