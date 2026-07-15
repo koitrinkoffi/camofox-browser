@@ -1054,6 +1054,14 @@ async function launchBrowserInstance() {
         },
       });
       options.proxy = normalizePlaywrightProxy(options.proxy);
+      // Playwright defaults handleSIGTERM/SIGINT/SIGHUP to true and registers its
+      // own signal handlers that send Browser.close to Firefox the instant a signal
+      // arrives — racing ahead of our gracefulShutdown() sequencing (including the
+      // persistence shutdown checkpoint). Disable them so gracefulShutdown() is the
+      // sole shutdown authority. (upstream PR #7163)
+      options.handleSIGTERM = false;
+      options.handleSIGINT = false;
+      options.handleSIGHUP = false;
       await pluginEvents.emitAsync('browser:launching', { options });
 
       candidateBrowser = await firefox.launch(options);
@@ -1214,6 +1222,17 @@ async function getSession(userId, { trace = false } = {}) {
       } catch (err) {
         log('warn', 'session context dead, recreating', { userId: key, error: err.message });
         await closeSession(key, session, { reason: 'dead_context', clearDownloads: true, clearLocks: true });
+        session = null;
+      }
+      // Detect zombie CDP connections — the sync pages() probe above can pass even
+      // when newPage() would hang for 30s. If nothing navigated successfully in
+      // 120s the context is likely stale; recreate it proactively. (upstream PR #5416)
+      if (session && Date.now() - healthState.lastSuccessfulNav > 120_000) {
+        log('warn', 'session context possibly stale, recreating', {
+          userId: key,
+          lastNavAgeMs: Date.now() - healthState.lastSuccessfulNav,
+        });
+        await closeSession(key, session, { reason: 'stale_context', clearDownloads: true, clearLocks: true });
         session = null;
       }
     }
@@ -4295,6 +4314,51 @@ app.post('/tabs/:tabId/mouse-wheel', async (req, res) => {
   }
 });
 
+// Network response capture: attaches a Playwright page.on("response") listener for the
+// requested duration and returns all matching responses. Operates at the browser network
+// layer, bypassing any in-page JS, Service Worker, or closure-cached fetch references.
+// (e.g. auto-discover the current LinkedIn Voyager persisted-query ids.) (upstream PR #4210)
+app.post('/tabs/:tabId/capture-network', authMiddleware(), express.json({ limit: '64kb' }), async (req, res) => {
+  try {
+    const { userId, urlPattern = 'graphql', durationMs = 15000, maxBodyBytes = 1000000, maxCaptures = 100 } = req.body;
+    if (!userId) return res.status(400).json({ error: 'userId required' });
+
+    const session = sessions.get(normalizeUserId(userId));
+    const found = session && findTab(session, req.params.tabId);
+    if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
+    session.lastAccess = Date.now();
+
+    const { tabState } = found;
+    tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
+
+    const re = new RegExp(urlPattern, 'i');
+    const captures = [];
+    const handler = async (response) => {
+      try {
+        const url = response.url();
+        if (!re.test(url)) return;
+        if (captures.length >= maxCaptures) return;
+        const status = response.status();
+        let body = '';
+        try { body = await response.text(); } catch (e) { body = `__BODY_ERROR__:${e.message}`; }
+        if (body.length > maxBodyBytes) body = body.slice(0, maxBodyBytes) + '__TRUNCATED__';
+        captures.push({ url, status, len: body.length, body });
+      } catch (e) {
+        captures.push({ err: e.message });
+      }
+    };
+    tabState.page.on('response', handler);
+    await new Promise(r => setTimeout(r, Math.min(durationMs, 60000)));
+    tabState.page.off('response', handler);
+
+    pluginEvents.emit('tab:capture-network', { userId, tabId: req.params.tabId, captureCount: captures.length });
+    res.json({ ok: true, captureCount: captures.length, captures });
+  } catch (err) {
+    log('error', 'capture-network failed', { reqId: req.reqId, error: err.message });
+    handleRouteError(err, req, res);
+  }
+});
+
 /**
  * @openapi
  * /tabs/{tabId}/drag:
@@ -6813,8 +6877,10 @@ async function gracefulShutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   log('info', 'shutting down', { signal });
-  pluginEvents.emit('server:shutdown', { signal });
 
+  // Arm the watchdog and stop accepting new connections before anything that can
+  // block or reject — a hung/failing server:shutdown listener must not disable the
+  // force-exit safety net. server:shutdown is now emitted (awaited) below. (PR #7163)
   const forceTimeout = setTimeout(() => {
     log('error', 'shutdown timed out, forcing exit');
     process.exit(1);
@@ -6823,6 +6889,13 @@ async function gracefulShutdown(signal) {
 
   server.close();
   stopMemoryReporter();
+
+  // Await async server:shutdown listeners (e.g. the persistence checkpoint that
+  // reads context.storageState()) BEFORE closing any session context, so a fresh
+  // login isn't lost to a race with context.close(). (upstream PR #7163)
+  await pluginEvents.emitAsync('server:shutdown', { signal }).catch((err) => {
+    log('error', 'server:shutdown listener failed', { error: err.message });
+  });
 
   await closeAllSessions(`shutdown:${signal}`, {
     clearDownloads: false,
