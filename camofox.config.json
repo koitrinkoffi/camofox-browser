@@ -12,7 +12,11 @@
       "timezone": "Europe/Paris",
       "geoLat": 48.1173,
       "geoLon": -1.6778,
-      "blockWebrtc": true
+      "blockWebrtc": true,
+      "forceIpv4": true,
+      "geoFromIp": true,
+      "geoTimezoneFromIp": true,
+      "geoTtlMs": 21600000
     }
   }
 }
